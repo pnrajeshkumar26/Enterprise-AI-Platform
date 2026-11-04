@@ -176,3 +176,32 @@ LLM_RUNTIME_UP = Gauge(
 )
 
 LLM_RUNTIME_UP.set(1)
+
+
+# -------------------------------------------------------------------
+# Workflow execution telemetry
+# -------------------------------------------------------------------
+
+LLM_WORKFLOW_EXECUTIONS_TOTAL = Counter(
+    "llm_workflow_executions_total",
+    "Total workflow executions by workflow and outcome.",
+    ["workflow", "status"],
+)
+
+LLM_WORKFLOW_DURATION_SECONDS = Histogram(
+    "llm_workflow_duration_seconds",
+    "End-to-end workflow execution duration in seconds.",
+    ["workflow", "status"],
+)
+
+LLM_WORKFLOW_RETRIES_TOTAL = Counter(
+    "llm_workflow_retries_total",
+    "Total corrective workflow retry attempts by reason and outcome.",
+    ["workflow", "reason", "status"],
+)
+
+LLM_WORKFLOW_STAGE_DURATION_SECONDS = Histogram(
+    "llm_workflow_stage_duration_seconds",
+    "Duration of individual workflow execution stages in seconds.",
+    ["workflow", "stage", "status"],
+)
