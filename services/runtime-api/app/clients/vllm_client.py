@@ -78,10 +78,7 @@ class VLLMClient:
             "top_p": 0.9,
         }
 
-        logger.info(
-            "Sending generation request to vLLM: %s",
-            self.base_url,
-        )
+        logger.info("Sending generation request to vLLM")
 
         response = requests.post(
             f"{self.base_url}/v1/chat/completions",
@@ -122,7 +119,7 @@ class VLLMClient:
             )
 
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            logger.error("Unexpected vLLM response: %s", data)
+            logger.error("Unexpected vLLM response structure: missing or invalid completion fields")
             raise ValueError(
                 "vLLM response did not contain a valid completion "
                 "and token usage"

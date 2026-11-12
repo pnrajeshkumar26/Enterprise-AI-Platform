@@ -33,7 +33,7 @@ class TGIClient:
             },
         }
 
-        logger.info("Sending generation request to TGI: %s", self.base_url)
+        logger.info("Sending generation request to TGI")
 
         response = requests.post(
             f"{self.base_url}/generate",
@@ -48,7 +48,7 @@ class TGIClient:
         generated_text = data.get("generated_text")
 
         if generated_text is None:
-            logger.error("Unexpected TGI response: %s", data)
+            logger.error("Unexpected TGI response structure: missing generated_text field")
             raise ValueError("TGI response did not contain 'generated_text'")
 
         return generated_text

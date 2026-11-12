@@ -300,3 +300,158 @@ groups:
           isPaused: false
           notification_settings:
             receiver: empty
+        - uid: wf-failure-rate-high
+          title: High Workflow Failure Rate
+          condition: C
+          data:
+            - refId: A
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: prometheus
+              model:
+                editorMode: code
+                expr: |
+                  (
+                    100 *
+                    (
+                      sum by (workflow) (
+                        rate(llm_workflow_executions_total{status="failure"}[5m])
+                      )
+                      or on (workflow)
+                      (
+                        0 * sum by (workflow) (
+                          rate(llm_workflow_executions_total[5m])
+                        )
+                      )
+                    )
+                    /
+                    sum by (workflow) (
+                      rate(llm_workflow_executions_total[5m])
+                    )
+                  )
+                  and on (workflow)
+                  (
+                    sum by (workflow) (
+                      rate(llm_workflow_executions_total[5m])
+                    ) > 0
+                  )
+                instant: true
+                intervalMs: 1000
+                legendFormat: __auto
+                maxDataPoints: 43200
+                range: false
+                refId: A
+            - refId: C
+              queryType: expression
+              datasourceUid: __expr__
+              model:
+                conditions:
+                  - evaluator:
+                      params:
+                        - 5
+                      type: gt
+                    operator:
+                      type: and
+                    query:
+                      params:
+                        - C
+                    reducer:
+                      params: []
+                      type: last
+                    type: query
+                datasource:
+                  type: __expr__
+                  uid: __expr__
+                expression: A
+                intervalMs: 1000
+                maxDataPoints: 43200
+                refId: C
+                type: threshold
+          noDataState: OK
+          execErrState: Error
+          for: 5m
+          keepFiringFor: 30s
+          annotations:
+            description: |-
+              More than 5% of workflow executions have failed over the last 5 minutes.
+              Check workflow execution traces, routing, generation and backend availability.
+            summary: Workflow execution failure rate is high.
+          labels:
+            service: workflow
+            severity: warning
+          isPaused: false
+          notification_settings:
+            receiver: empty
+
+        - uid: wf-p95-duration-high
+          title: High Workflow P95 Duration
+          condition: C
+          data:
+            - refId: A
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: prometheus
+              model:
+                editorMode: code
+                expr: |
+                  histogram_quantile(
+                    0.95,
+                    sum by (le, workflow) (
+                      rate(llm_workflow_duration_seconds_bucket[5m])
+                    )
+                  )
+                  and on (workflow)
+                  (
+                    sum by (workflow) (
+                      rate(llm_workflow_duration_seconds_count[5m])
+                    ) > 0
+                  )
+                instant: true
+                intervalMs: 1000
+                legendFormat: __auto
+                maxDataPoints: 43200
+                range: false
+                refId: A
+            - refId: C
+              queryType: expression
+              datasourceUid: __expr__
+              model:
+                conditions:
+                  - evaluator:
+                      params:
+                        - 30
+                      type: gt
+                    operator:
+                      type: and
+                    query:
+                      params:
+                        - C
+                    reducer:
+                      params: []
+                      type: last
+                    type: query
+                datasource:
+                  type: __expr__
+                  uid: __expr__
+                expression: A
+                intervalMs: 1000
+                maxDataPoints: 43200
+                refId: C
+                type: threshold
+          noDataState: OK
+          execErrState: Error
+          for: 5m
+          keepFiringFor: 30s
+          annotations:
+            description: |-
+              Workflow P95 execution duration has exceeded 30 seconds for at least 5 minutes.
+              Inspect workflow stage durations, generation latency and backend performance.
+            summary: Workflow execution latency is high.
+          labels:
+            service: workflow
+            severity: warning
+          isPaused: false
+          notification_settings:
+            receiver: empty

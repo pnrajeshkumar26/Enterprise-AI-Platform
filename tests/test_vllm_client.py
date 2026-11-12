@@ -103,3 +103,45 @@ def test_vllm_client_raises_for_invalid_completion(monkeypatch):
         raise AssertionError(
             "Expected ValueError for invalid vLLM response"
     )
+
+
+def test_vllm_client_does_not_log_backend_payload_or_url_secret(
+    monkeypatch,
+    caplog,
+):
+    import logging
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "choices": [],
+                "debug_payload": "SENSITIVE_BACKEND_PAYLOAD",
+            }
+
+    monkeypatch.setattr(
+        "app.clients.vllm_client.requests.post",
+        lambda url, json, timeout: FakeResponse(),
+    )
+
+    client = VLLMClient(
+        "https://user:URL_SECRET@enterprise-vllm:8000",
+        "microsoft/Phi-3-mini-4k-instruct",
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.clients.vllm_client"):
+        try:
+            client.generate("SENSITIVE_USER_PROMPT")
+        except ValueError as exc:
+            assert "valid completion" in str(exc)
+        else:
+            raise AssertionError(
+                "Expected ValueError for invalid vLLM response"
+            )
+
+    assert "Unexpected vLLM response structure" in caplog.text
+    assert "SENSITIVE_BACKEND_PAYLOAD" not in caplog.text
+    assert "URL_SECRET" not in caplog.text
+    assert "SENSITIVE_USER_PROMPT" not in caplog.text
