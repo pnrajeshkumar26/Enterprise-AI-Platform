@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     app_name: str = "Enterprise Runtime API"
     app_version: str = "1.0.0"
     app_env: str = "development"
+    gpu_metrics_enabled: bool = True
 
     # Self-hosted GPU compute cost baseline
     compute_instance_type: str = "g4dn.xlarge"

@@ -1,0 +1,113 @@
+﻿otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  output {
+    traces = [otelcol.processor.transform.privacy.input]
+  }
+}
+
+otelcol.processor.transform "privacy" {
+  error_mode = "propagate"
+
+  trace_statements {
+    context = "spanevent"
+    statements = [
+      `delete_key(attributes, "exception.message")`,
+      `delete_key(attributes, "exception.stacktrace")`,
+    ]
+  }
+
+  trace_statements {
+    context = "span"
+    statements = [
+      `set(status.message, "")`,
+    ]
+  }
+
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+
+    tls {
+      insecure = true
+    }
+  }
+}
+
+// Discover Docker containers for log collection.
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+// Collect logs only from the Enterprise Runtime API container.
+discovery.relabel "runtime_api_only" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/?enterprise-runtime-api"
+    action        = "keep"
+  }
+}
+
+// Read the selected container's stdout/stderr logs.
+loki.source.docker "runtime_api" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.runtime_api_only.output
+  forward_to = [loki.process.runtime_api_privacy.receiver]
+
+  labels = {"job" = "runtime-api", "service" = "enterprise-runtime-api"}
+}
+
+// Redact sensitive values from Runtime API logs before Loki ingestion.
+loki.process "runtime_api_privacy" {
+  // Replace URL user-info, including username and password.
+  stage.replace {
+    expression = `(?i)(https?://[^/@\s]+@)`
+    replace    = "[REDACTED]"
+  }
+
+  // Replace the complete bearer authorization field.
+  stage.replace {
+    expression = `(?i)(authorization\s*[:=]\s*bearer\s+[^\s,;"']+|bearer\s+[^\s,;"']+)`
+    replace    = "[REDACTED]"
+  }
+
+  // Replace complete credential assignments.
+  stage.replace {
+    expression = `(?i)("?(?:password|passwd|passphrase|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|authorization|cookie|set-cookie)"?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&]+))`
+    replace    = "[REDACTED]"
+  }
+
+  // Replace complete prompt and generated-content fields.
+  stage.replace {
+    expression = `(?i)("?(?:prompt|inputs|generated_text|messages|content|debug_payload|request_body|response_body)"?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&]+))`
+    replace    = "[REDACTED]"
+  }
+
+  forward_to = [loki.write.local.receiver]
+}
+
+// Send application logs to Loki.
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

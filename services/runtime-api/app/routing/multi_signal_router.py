@@ -52,9 +52,9 @@ class MultiSignalRouter:
         model: ModelSignalSet,
         base_selected_model: str,
         peer: ModelSignalSet,
-        gpu_utilization_percent: float,
-        gpu_memory_utilization_percent: float,
-        gpu_memory_free_mib: float,
+        gpu_utilization_percent: float | None,
+        gpu_memory_utilization_percent: float | None,
+        gpu_memory_free_mib: float | None,
     ) -> ModelScoreBreakdown:
         if not model.capacity.has_capacity:
             return ModelScoreBreakdown(
@@ -85,18 +85,22 @@ class MultiSignalRouter:
             elif model.average_latency > peer.average_latency:
                 latency_score = -1.0
 
-        gpu_pressure = (
-            gpu_utilization_percent >= 80
-            or gpu_memory_utilization_percent >= 80
-            or gpu_memory_free_mib < 2048
-        )
-
         gpu_pressure_score = 0.0
-        if gpu_pressure:
-            if model.model == "tinyllama":
-                gpu_pressure_score = 1.0
-            elif model.model == "phi3":
-                gpu_pressure_score = -1.0
+        if all(value is not None for value in (
+            gpu_utilization_percent,
+            gpu_memory_utilization_percent,
+            gpu_memory_free_mib,
+        )):
+            gpu_pressure = (
+                gpu_utilization_percent >= 80
+                or gpu_memory_utilization_percent >= 80
+                or gpu_memory_free_mib < 2048
+            )
+            if gpu_pressure:
+                if model.model == "tinyllama":
+                    gpu_pressure_score = 1.0
+                elif model.model == "phi3":
+                    gpu_pressure_score = -1.0
 
         total_score = (
             base_preference_score
@@ -121,9 +125,9 @@ class MultiSignalRouter:
         phi3_capacity: TokenCapacityState,
         tinyllama_avg_latency: float | None,
         phi3_avg_latency: float | None,
-        gpu_utilization_percent: float,
-        gpu_memory_utilization_percent: float,
-        gpu_memory_free_mib: float,
+        gpu_utilization_percent: float | None,
+        gpu_memory_utilization_percent: float | None,
+        gpu_memory_free_mib: float | None,
     ) -> MultiSignalDecision:
         tinyllama = ModelSignalSet(
             model="tinyllama",

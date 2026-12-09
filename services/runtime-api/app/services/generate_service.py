@@ -1,9 +1,14 @@
+from contextlib import contextmanager
+
 import logging
 import math
 import os
 import time
 
 import requests
+
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 from app.clients.vllm_client import VLLMClient
 from app.core.config import settings
@@ -24,6 +29,10 @@ from app.core.runtime_metrics import (
     LLM_ROUTING_SCORE_MARGIN,
     LLM_ROUTING_SELECTED_MODELS_TOTAL,
     LLM_TOKENS_TOTAL,
+    LLM_WORKFLOW_DURATION_SECONDS,
+    LLM_WORKFLOW_EXECUTIONS_TOTAL,
+    LLM_WORKFLOW_RETRIES_TOTAL,
+    LLM_WORKFLOW_STAGE_DURATION_SECONDS,
 )
 from app.cost.estimator import CostEstimator
 from app.gateway.gateway import llm_gateway
@@ -41,6 +50,77 @@ from app.schemas.generate import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _start_workflow_span(name: str):
+    """Create workflow spans without automatically recording exception messages."""
+
+    allowed_names = {
+        "workflow.execute",
+        "workflow.routing",
+        "workflow.model_validation",
+        "workflow.generation",
+        "workflow.quality_validation",
+        "workflow.retry",
+    }
+
+    if name not in allowed_names:
+        raise ValueError("Unsupported workflow span name")
+
+    return trace.get_tracer(__name__).start_as_current_span(
+        name,
+        record_exception=False,
+        set_status_on_exception=False,
+    )
+
+
+@contextmanager
+def _observe_workflow_stage(stage: str):
+    """Observe one workflow stage with bounded outcome labels."""
+
+    allowed_stages = {
+        "routing",
+        "model_validation",
+        "generation",
+        "quality_validation",
+        "retry",
+    }
+
+    if stage not in allowed_stages:
+        raise ValueError("Unsupported workflow stage")
+
+    started = time.perf_counter()
+    outcome = "success"
+
+    def set_outcome(value: str) -> None:
+        nonlocal outcome
+
+        if value not in {"success", "rejected", "failure", "timeout"}:
+            raise ValueError("Unsupported workflow stage outcome")
+
+        outcome = value
+
+    try:
+        yield set_outcome
+
+    except CapacityRoutingError:
+        outcome = "rejected"
+        raise
+
+    except (requests.Timeout, TimeoutError):
+        outcome = "timeout"
+        raise
+
+    except Exception:
+        outcome = "failure"
+        raise
+
+    finally:
+        LLM_WORKFLOW_STAGE_DURATION_SECONDS.labels(
+            workflow="llm_generation",
+            stage=stage,
+            status=outcome,
+        ).observe(time.perf_counter() - started)
 
 
 class GenerateService:
@@ -203,7 +283,76 @@ class GenerateService:
                 max_tokens=max_output_tokens,
             )
 
-            guard = response_guard.validate(result.text)
+            tracer = trace.get_tracer(__name__)
+
+            with _observe_workflow_stage(
+                "quality_validation"
+            ) as set_quality_outcome, _start_workflow_span(
+                "workflow.quality_validation"
+            ) as validation_span:
+                validation_span.set_attribute(
+                    "workflow.attempt",
+                    1,
+                )
+
+                try:
+                    guard = response_guard.validate(result.text)
+                except (requests.Timeout, TimeoutError) as exc:
+                    set_quality_outcome("timeout")
+                    validation_span.set_attribute(
+                        "workflow.validation_result",
+                        "error",
+                    )
+                    validation_span.set_attribute(
+                        "workflow.status",
+                        "timeout",
+                    )
+                    validation_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    validation_span.set_status(
+                        Status(StatusCode.ERROR, "timeout")
+                    )
+                    raise
+                except Exception as exc:
+                    set_quality_outcome("failure")
+                    validation_span.set_attribute(
+                        "workflow.validation_result",
+                        "error",
+                    )
+                    validation_span.set_attribute(
+                        "workflow.status",
+                        "failure",
+                    )
+                    validation_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    validation_span.set_status(
+                        Status(StatusCode.ERROR, type(exc).__name__)
+                    )
+                    raise
+
+                if not guard.valid:
+                    set_quality_outcome('rejected')
+
+                validation_span.set_attribute(
+                    "workflow.validation_result",
+                    "valid" if guard.valid else "invalid",
+                )
+                validation_span.set_attribute(
+                    "workflow.status",
+                    "success" if guard.valid else "rejected",
+                )
+
+                if not guard.valid:
+                    validation_span.set_status(
+                        Status(
+                            StatusCode.ERROR,
+                            "quality_guard_rejected",
+                        )
+                    )
 
             if guard.valid:
                 LLM_BACKEND_UP.labels(
@@ -213,8 +362,8 @@ class GenerateService:
                 return result
 
             logger.warning(
-                "Phi-3 response failed quality guard: %s; retrying once",
-                guard.reason,
+                "Phi-3 response failed quality guard; "
+                "starting one corrective retry"
             )
 
             retry_prompt = (
@@ -227,19 +376,155 @@ class GenerateService:
                 256,
             )
 
-            result = self.vllm_client.generate(
-                retry_prompt,
-                max_tokens=retry_budget,
-                temperature=0.1,
-            )
+            retry_outcome = "failure"
 
-            retry_guard = response_guard.validate(result.text)
+            with _observe_workflow_stage("retry"), _start_workflow_span(
+                "workflow.retry"
+            ) as retry_span:
+                retry_started = time.perf_counter()
 
-            if not retry_guard.valid:
-                raise RuntimeError(
-                    "Phi-3 response failed quality validation after retry: "
-                    f"{retry_guard.reason}"
+                retry_span.set_attribute(
+                    "workflow.attempt",
+                    2,
                 )
+                retry_span.set_attribute(
+                    "workflow.retry_reason",
+                    "quality_guard_rejection",
+                )
+                retry_span.set_attribute(
+                    "workflow.status",
+                    "running",
+                )
+
+                try:
+                    result = self.vllm_client.generate(
+                        retry_prompt,
+                        max_tokens=retry_budget,
+                        temperature=0.1,
+                    )
+
+                    with _observe_workflow_stage(
+                        "quality_validation"
+                    ) as set_retry_quality_outcome, _start_workflow_span(
+                        "workflow.quality_validation"
+                    ) as retry_validation_span:
+                        retry_validation_span.set_attribute(
+                            "workflow.attempt",
+                            2,
+                        )
+
+                        try:
+                            retry_guard = response_guard.validate(
+                                result.text
+                            )
+                        except (requests.Timeout, TimeoutError) as exc:
+                            set_retry_quality_outcome("timeout")
+                            retry_validation_span.set_attribute(
+                                "workflow.validation_result",
+                                "error",
+                            )
+                            retry_validation_span.set_attribute(
+                                "workflow.status",
+                                "timeout",
+                            )
+                            retry_validation_span.set_attribute(
+                                "error.type",
+                                type(exc).__name__,
+                            )
+                            retry_validation_span.set_status(
+                                Status(StatusCode.ERROR, "timeout")
+                            )
+                            raise
+                        except Exception as exc:
+                            set_retry_quality_outcome("failure")
+                            retry_validation_span.set_attribute(
+                                "workflow.validation_result",
+                                "error",
+                            )
+                            retry_validation_span.set_attribute(
+                                "workflow.status",
+                                "failure",
+                            )
+                            retry_validation_span.set_attribute(
+                                "error.type",
+                                type(exc).__name__,
+                            )
+                            retry_validation_span.set_status(
+                                Status(StatusCode.ERROR, type(exc).__name__)
+                            )
+                            raise
+
+                        if not retry_guard.valid:
+                            set_retry_quality_outcome("rejected")
+
+                        retry_validation_span.set_attribute(
+                            "workflow.validation_result",
+                            "valid" if retry_guard.valid else "invalid",
+                        )
+                        retry_validation_span.set_attribute(
+                            "workflow.status",
+                            "success" if retry_guard.valid else "rejected",
+                        )
+
+                        if not retry_guard.valid:
+                            retry_validation_span.set_status(
+                                Status(
+                                    StatusCode.ERROR,
+                                    "quality_guard_rejected",
+                                )
+                            )
+
+                    if not retry_guard.valid:
+                        raise RuntimeError(
+                            "Phi-3 response failed quality validation after retry"
+                        )
+
+                    retry_outcome = "success"
+                    retry_span.set_attribute(
+                        "workflow.status",
+                        "success",
+                    )
+
+                except (requests.Timeout, TimeoutError) as exc:
+                    retry_outcome = "timeout"
+                    retry_span.set_attribute(
+                        "workflow.status",
+                        "timeout",
+                    )
+                    retry_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    retry_span.set_status(
+                        Status(StatusCode.ERROR, "timeout")
+                    )
+                    raise
+
+                except Exception as exc:
+                    retry_span.set_attribute(
+                        "workflow.status",
+                        "failure",
+                    )
+                    retry_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    retry_span.set_status(
+                        Status(StatusCode.ERROR, type(exc).__name__)
+                    )
+                    raise
+
+                finally:
+                    LLM_WORKFLOW_RETRIES_TOTAL.labels(
+                        workflow="llm_generation",
+                        reason="quality_guard_rejection",
+                        status=retry_outcome,
+                    ).inc()
+
+                    retry_span.set_attribute(
+                        "workflow.duration_seconds",
+                        time.perf_counter() - retry_started,
+                    )
 
             LLM_BACKEND_UP.labels(
                 backend="phi3"
@@ -353,6 +638,96 @@ class GenerateService:
         prompt: str,
         max_output_tokens: int | None = None,
     ) -> GenerateResponse:
+        """Execute generation within a traced workflow lifecycle."""
+
+        workflow_name = "llm_generation"
+        started = time.perf_counter()
+        outcome = "failure"
+
+        requested_model = (model_name or "auto").lower().strip()
+        if requested_model not in {"auto", "tinyllama", "phi3"}:
+            requested_model = "other"
+
+        tracer = trace.get_tracer(__name__)
+
+        with _start_workflow_span("workflow.execute") as span:
+            span.set_attribute("workflow.name", workflow_name)
+            span.set_attribute("workflow.requested_model", requested_model)
+            span.set_attribute("workflow.status", "running")
+
+            try:
+                response = self._execute_generation(
+                    model_name,
+                    prompt,
+                    max_output_tokens,
+                )
+
+                outcome = "success"
+
+                if (
+                    response.routing is not None
+                    and response.routing.selected_model
+                    in {"tinyllama", "phi3"}
+                ):
+                    span.set_attribute(
+                        "workflow.selected_model",
+                        response.routing.selected_model,
+                    )
+
+                return response
+
+            except CapacityRoutingError:
+                outcome = "rejected"
+                span.set_attribute(
+                    "workflow.failure_type",
+                    "capacity_routing",
+                )
+                span.set_status(
+                    Status(StatusCode.ERROR, "capacity_rejected")
+                )
+                raise
+
+            except (requests.Timeout, TimeoutError):
+                outcome = "timeout"
+                span.set_attribute(
+                    "workflow.failure_type",
+                    "timeout",
+                )
+                span.set_status(
+                    Status(StatusCode.ERROR, "timeout")
+                )
+                raise
+
+            except Exception as exc:
+                outcome = "failure"
+                span.set_attribute("error.type", type(exc).__name__)
+                span.set_status(
+                    Status(StatusCode.ERROR, type(exc).__name__)
+                )
+                raise
+
+            finally:
+                duration = time.perf_counter() - started
+
+                span.set_attribute("workflow.status", outcome)
+                span.set_attribute("workflow.duration_seconds", duration)
+
+                LLM_WORKFLOW_EXECUTIONS_TOTAL.labels(
+                    workflow=workflow_name,
+                    status=outcome,
+                ).inc()
+
+                LLM_WORKFLOW_DURATION_SECONDS.labels(
+                    workflow=workflow_name,
+                    status=outcome,
+                ).observe(duration)
+
+    def _execute_generation(
+        self,
+        model_name: str,
+        prompt: str,
+        max_output_tokens: int | None = None,
+    ) -> GenerateResponse:
 
         requested_model = (
             model_name or "auto"
@@ -365,28 +740,99 @@ class GenerateService:
             # -------------------------------------------------------
             # Gateway routing
             # -------------------------------------------------------
-            context = llm_gateway.create_context(
-                requested_model=requested_model,
-                prompt=prompt,
-                requested_output_tokens=max_output_tokens,
+            tracer = trace.get_tracer(__name__)
+            safe_requested_model = (
+                requested_model
+                if requested_model in {"auto", "tinyllama", "phi3"}
+                else "other"
             )
 
-            decision = llm_gateway.decide(context)
-            selected_model = decision.selected_model
+            with _observe_workflow_stage("routing"), _start_workflow_span(
+                "workflow.routing"
+            ) as routing_span:
+                routing_span.set_attribute(
+                    "workflow.requested_model",
+                    safe_requested_model,
+                )
 
-            self._record_routing_metrics(
-                requested_model=requested_model,
-                selected_model=selected_model,
-                decision=decision,
-            )
+                try:
+                    context = llm_gateway.create_context(
+                        requested_model=requested_model,
+                        prompt=prompt,
+                        requested_output_tokens=max_output_tokens,
+                    )
 
-            output_budget = decision.output_token_budget
+                    decision = llm_gateway.decide(context)
+                    selected_model = decision.selected_model
 
-            self._record_routing_metrics(
-                requested_model=requested_model,
-                selected_model=selected_model,
-                decision=decision,
-            )
+                    self._record_routing_metrics(
+                        requested_model=requested_model,
+                        selected_model=selected_model,
+                        decision=decision,
+                    )
+
+                    output_budget = decision.output_token_budget
+
+                    safe_selected_model = (
+                        selected_model
+                        if selected_model in {"tinyllama", "phi3"}
+                        else "other"
+                    )
+
+                    routing_span.set_attribute(
+                        "workflow.selected_model",
+                        safe_selected_model,
+                    )
+                    routing_span.set_attribute(
+                        "workflow.routing_outcome",
+                        decision.routing_outcome,
+                    )
+                    routing_span.set_attribute(
+                        "workflow.status",
+                        "success",
+                    )
+
+                except CapacityRoutingError as exc:
+                    routing_span.set_attribute(
+                        "workflow.status",
+                        "rejected",
+                    )
+                    routing_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    routing_span.set_status(
+                        Status(StatusCode.ERROR, "capacity_rejected")
+                    )
+                    raise
+
+                except (requests.Timeout, TimeoutError) as exc:
+                    routing_span.set_attribute(
+                        "workflow.status",
+                        "timeout",
+                    )
+                    routing_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    routing_span.set_status(
+                        Status(StatusCode.ERROR, "timeout")
+                    )
+                    raise
+
+                except Exception as exc:
+                    routing_span.set_attribute(
+                        "workflow.status",
+                        "failure",
+                    )
+                    routing_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    routing_span.set_status(
+                        Status(StatusCode.ERROR, type(exc).__name__)
+                    )
+                    raise
 
             if requested_model == "auto":
                 logger.info(
@@ -408,38 +854,153 @@ class GenerateService:
             # -------------------------------------------------------
             # Model validation
             # -------------------------------------------------------
-            model = get_model(selected_model)
-
-            if model is None:
-                raise ValueError(
-                    f"Model '{selected_model}' not found"
+            with _observe_workflow_stage("model_validation"), _start_workflow_span(
+                "workflow.model_validation"
+            ) as validation_span:
+                validation_span.set_attribute(
+                    "workflow.selected_model",
+                    safe_selected_model,
                 )
 
-            if not model.enabled:
-                raise ValueError(
-                    f"Model '{selected_model}' is disabled"
-                )
+                try:
+                    model = get_model(selected_model)
+
+                    if model is None:
+                        raise ValueError(
+                            f"Model '{selected_model}' not found"
+                        )
+
+                    if not model.enabled:
+                        raise ValueError(
+                            f"Model '{selected_model}' is disabled"
+                        )
+
+                    validation_span.set_attribute(
+                        "workflow.validation_result",
+                        "valid",
+                    )
+                    validation_span.set_attribute(
+                        "workflow.status",
+                        "success",
+                    )
+
+                except (requests.Timeout, TimeoutError) as exc:
+                    validation_span.set_attribute(
+                        "workflow.validation_result",
+                        "error",
+                    )
+                    validation_span.set_attribute(
+                        "workflow.status",
+                        "timeout",
+                    )
+                    validation_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    validation_span.set_status(
+                        Status(StatusCode.ERROR, "timeout")
+                    )
+                    raise
+
+                except Exception as exc:
+                    validation_span.set_attribute(
+                        "workflow.validation_result",
+                        "invalid",
+                    )
+                    validation_span.set_attribute(
+                        "workflow.status",
+                        "failure",
+                    )
+                    validation_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    validation_span.set_status(
+                        Status(StatusCode.ERROR, type(exc).__name__)
+                    )
+                    raise
 
             # -------------------------------------------------------
             # Inference
             # -------------------------------------------------------
-            if selected_model == "tinyllama":
-                result = self._generate_tinyllama(
-                    prompt,
+            backend_name = (
+                "tinyllama"
+                if selected_model == "tinyllama"
+                else "vllm"
+                if selected_model == "phi3"
+                else "other"
+            )
+
+            with _observe_workflow_stage("generation"), _start_workflow_span(
+                "workflow.generation"
+            ) as generation_span:
+                generation_span.set_attribute(
+                    "workflow.selected_model",
+                    safe_selected_model,
+                )
+                generation_span.set_attribute(
+                    "workflow.backend",
+                    backend_name,
+                )
+                generation_span.set_attribute(
+                    "workflow.output_token_budget",
                     output_budget,
                 )
-
-            elif selected_model == "phi3":
-                result = self._generate_phi3(
-                    prompt,
-                    output_budget,
+                generation_span.set_attribute(
+                    "workflow.attempt",
+                    1,
                 )
 
-            else:
-                raise ValueError(
-                    f"No inference engine configured for "
-                    f"'{selected_model}'"
-                )
+                try:
+                    if selected_model == "tinyllama":
+                        result = self._generate_tinyllama(
+                            prompt,
+                            output_budget,
+                        )
+
+                    elif selected_model == "phi3":
+                        result = self._generate_phi3(
+                            prompt,
+                            output_budget,
+                        )
+
+                    else:
+                        raise ValueError(
+                            "No inference engine configured"
+                        )
+
+                    generation_span.set_attribute(
+                        "workflow.status",
+                        "success",
+                    )
+
+                except (requests.Timeout, TimeoutError) as exc:
+                    generation_span.set_attribute(
+                        "workflow.status",
+                        "timeout",
+                    )
+                    generation_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    generation_span.set_status(
+                        Status(StatusCode.ERROR, "timeout")
+                    )
+                    raise
+
+                except Exception as exc:
+                    generation_span.set_attribute(
+                        "workflow.status",
+                        "failure",
+                    )
+                    generation_span.set_attribute(
+                        "error.type",
+                        type(exc).__name__,
+                    )
+                    generation_span.set_status(
+                        Status(StatusCode.ERROR, type(exc).__name__)
+                    )
+                    raise
 
             # -------------------------------------------------------
             # Success metrics
@@ -580,7 +1141,7 @@ class GenerateService:
                 routing=routing_explanation,
             )
 
-        except CapacityRoutingError:
+        except CapacityRoutingError as exc:
             # Capacity rejection is a request failure, but not a
             # generation/inference failure because no backend was invoked.
             duration = time.perf_counter() - start
@@ -605,9 +1166,10 @@ class GenerateService:
                 selected_model=failure_model
             ).observe(duration)
 
-            logger.exception(
+            logger.error(
                 "Capacity routing rejected request: "
-                "request_id=%s requested=%s selected=%s duration=%.3fs",
+                "request_id=%s requested=%s selected=%s duration=%.3fs "
+                "error_type=%s",
                 (
                     decision.request_id
                     if "decision" in locals()
@@ -616,11 +1178,12 @@ class GenerateService:
                 requested_model,
                 failure_model,
                 duration,
+                type(exc).__name__,
             )
 
             raise
 
-        except Exception:
+        except Exception as exc:
             # -------------------------------------------------------
             # Failure metrics
             # -------------------------------------------------------
@@ -642,9 +1205,10 @@ class GenerateService:
                 selected_model=failure_model
             ).observe(duration)
 
-            logger.exception(
+            logger.error(
                 "Generation failed: "
-                "request_id=%s requested=%s selected=%s duration=%.3fs",
+                "request_id=%s requested=%s selected=%s duration=%.3fs "
+                "error_type=%s",
                 (
                     decision.request_id
                     if "decision" in locals()
@@ -653,6 +1217,7 @@ class GenerateService:
                 requested_model,
                 failure_model,
                 duration,
+                type(exc).__name__,
             )
 
             raise

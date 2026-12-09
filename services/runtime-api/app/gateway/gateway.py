@@ -1,5 +1,6 @@
 import uuid
 
+from app.core.config import settings
 from app.gateway.context import GatewayRequestContext
 from app.gateway.decision import GatewayDecision
 from app.gateway.latency import latency_tracker
@@ -51,7 +52,10 @@ class LLMGateway:
             latency_tracker.average_latency("phi3")
         )
 
-        gpu_state = gpu_resource_collector.collect()
+        gpu_state = (
+            gpu_resource_collector.collect()
+            if settings.gpu_metrics_enabled else None
+        )
 
         # -----------------------------------------------------------
         # Token capacity state for both available models
@@ -108,12 +112,15 @@ class LLMGateway:
                 phi3_avg_latency=phi3_avg_latency,
                 gpu_utilization_percent=(
                     gpu_state.gpu_utilization_percent
+                    if gpu_state is not None else None
                 ),
                 gpu_memory_utilization_percent=(
                     gpu_state.memory_utilization_percent
+                    if gpu_state is not None else None
                 ),
                 gpu_memory_free_mib=(
                     gpu_state.memory_free_mib
+                    if gpu_state is not None else None
                 ),
             )
 
@@ -179,16 +186,24 @@ class LLMGateway:
                 ),
                 tinyllama_avg_latency=tinyllama_avg_latency,
                 phi3_avg_latency=phi3_avg_latency,
-                gpu_name=gpu_state.gpu_name,
+                gpu_name=(
+                    gpu_state.gpu_name if gpu_state is not None else None
+                ),
                 gpu_utilization_percent=(
-                    gpu_state.gpu_utilization_percent
+                    gpu_state.gpu_utilization_percent if gpu_state is not None else None
                 ),
                 gpu_memory_utilization_percent=(
-                    gpu_state.memory_utilization_percent
+                    gpu_state.memory_utilization_percent if gpu_state is not None else None
                 ),
-                gpu_memory_total_mib=gpu_state.memory_total_mib,
-                gpu_memory_used_mib=gpu_state.memory_used_mib,
-                gpu_memory_free_mib=gpu_state.memory_free_mib,
+                gpu_memory_total_mib=(
+                    gpu_state.memory_total_mib if gpu_state is not None else None
+                ),
+                gpu_memory_used_mib=(
+                    gpu_state.memory_used_mib if gpu_state is not None else None
+                ),
+                gpu_memory_free_mib=(
+                    gpu_state.memory_free_mib if gpu_state is not None else None
+                ),
             )
 
         capacity_aware_router.select(
@@ -215,16 +230,24 @@ class LLMGateway:
             phi3_token_capacity=phi3_token_capacity,
             tinyllama_avg_latency=tinyllama_avg_latency,
             phi3_avg_latency=phi3_avg_latency,
-            gpu_name=gpu_state.gpu_name,
+            gpu_name=(
+                gpu_state.gpu_name if gpu_state is not None else None
+            ),
             gpu_utilization_percent=(
-                gpu_state.gpu_utilization_percent
+                gpu_state.gpu_utilization_percent if gpu_state is not None else None
             ),
             gpu_memory_utilization_percent=(
-                gpu_state.memory_utilization_percent
+                gpu_state.memory_utilization_percent if gpu_state is not None else None
             ),
-            gpu_memory_total_mib=gpu_state.memory_total_mib,
-            gpu_memory_used_mib=gpu_state.memory_used_mib,
-            gpu_memory_free_mib=gpu_state.memory_free_mib,
+            gpu_memory_total_mib=(
+                gpu_state.memory_total_mib if gpu_state is not None else None
+            ),
+            gpu_memory_used_mib=(
+                gpu_state.memory_used_mib if gpu_state is not None else None
+            ),
+            gpu_memory_free_mib=(
+                gpu_state.memory_free_mib if gpu_state is not None else None
+            ),
         )
 
 
