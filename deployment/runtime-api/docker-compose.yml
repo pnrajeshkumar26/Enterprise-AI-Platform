@@ -13,6 +13,7 @@ services:
 
     environment:
       MODEL_ROOT: /models
+      GPU_METRICS_ENABLED: "false"
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
       OTEL_SERVICE_NAME: enterprise-runtime-api
